@@ -1,0 +1,688 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>スペースインベーダー</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      background: #000;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: 'Courier New', monospace;
+      color: #0f0;
+      overflow: hidden;
+    }
+
+    #ui {
+      display: flex;
+      justify-content: space-between;
+      width: 600px;
+      padding: 8px 0;
+      font-size: 18px;
+      letter-spacing: 2px;
+    }
+
+    canvas {
+      border: 2px solid #0f0;
+      display: block;
+      background: #000;
+    }
+
+    #message {
+      margin-top: 12px;
+      font-size: 14px;
+      letter-spacing: 1px;
+      color: #0f0;
+      height: 20px;
+    }
+
+    #controls {
+      margin-top: 10px;
+      font-size: 12px;
+      color: #080;
+      text-align: center;
+      line-height: 1.8;
+    }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <span>スコア: <span id="score">0</span></span>
+    <span>レベル: <span id="level">1</span></span>
+    <span>残機: <span id="lives">3</span></span>
+  </div>
+  <canvas id="canvas" width="600" height="500"></canvas>
+  <div id="message">スペースキーでスタート</div>
+  <div id="controls">
+    ← → : 移動 &nbsp;|&nbsp; スペース : 発射 &nbsp;|&nbsp; スペース : スタート/リスタート
+  </div>
+
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const scoreEl = document.getElementById('score');
+    const levelEl = document.getElementById('level');
+    const livesEl = document.getElementById('lives');
+    const messageEl = document.getElementById('message');
+
+    const W = canvas.width;
+    const H = canvas.height;
+
+    // --- ゲーム定数 ---
+    const PLAYER_W = 40;
+    const PLAYER_H = 20;
+    const PLAYER_SPEED = 5;
+    const BULLET_SPEED = 8;
+    const INVADER_COLS = 11;
+    const INVADER_ROWS = 5;
+    const INVADER_W = 36;
+    const INVADER_H = 28;
+    const INVADER_PAD_X = 12;
+    const INVADER_PAD_Y = 12;
+    const BARRIER_COUNT = 4;
+
+    // --- 状態 ---
+    let state = 'title'; // title | playing | dead | gameover | clear
+    let score = 0;
+    let lives = 3;
+    let level = 1;
+    let frame = 0;
+    let animTick = 0;
+
+    let player, bullets, invaders, invaderBullets, barriers, ufo;
+    let invaderDir = 1;
+    let invaderDropFlag = false;
+    let invaderStepTimer = 0;
+    let invaderStepInterval = 60;
+    let ufoTimer = 0;
+    let ufoActive = false;
+    let explosions = [];
+
+    const keys = {};
+    document.addEventListener('keydown', e => {
+      keys[e.code] = true;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleSpace();
+      }
+    });
+    document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+    // --- 初期化 ---
+    function init(lvl) {
+      level = lvl;
+      frame = 0;
+      animTick = 0;
+      invaderDir = 1;
+      invaderDropFlag = false;
+      invaderStepTimer = 0;
+      invaderStepInterval = Math.max(8, 60 - (level - 1) * 8);
+      ufoTimer = 0;
+      ufoActive = false;
+      explosions = [];
+
+      player = {
+        x: W / 2 - PLAYER_W / 2,
+        y: H - 50,
+        w: PLAYER_W,
+        h: PLAYER_H,
+        shooting: false,
+        shootCooldown: 0
+      };
+
+      bullets = [];
+      invaderBullets = [];
+
+      // バリア
+      barriers = [];
+      const barrierW = 60;
+      const barrierH = 40;
+      const gap = (W - BARRIER_COUNT * barrierW) / (BARRIER_COUNT + 1);
+      for (let i = 0; i < BARRIER_COUNT; i++) {
+        const bx = gap + i * (barrierW + gap);
+        const by = H - 120;
+        // バリアをブロックで表現
+        const blocks = [];
+        const bw = 8;
+        const bh = 8;
+        const cols = barrierW / bw;
+        const rows = barrierH / bh;
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            // 角を丸くする
+            const skip =
+              (r === 0 && (c < 2 || c >= cols - 2)) ||
+              (r === 1 && (c === 0 || c === cols - 1)) ||
+              (r >= rows - 2 && c >= 2 && c < cols - 2);
+            if (!skip) {
+              blocks.push({ x: bx + c * bw, y: by + r * bh, w: bw, h: bh, alive: true });
+            }
+          }
+        }
+        barriers.push(blocks);
+      }
+
+      // インベーダー
+      invaders = [];
+      const startX = (W - INVADER_COLS * (INVADER_W + INVADER_PAD_X)) / 2 + 10;
+      const startY = 60 + (level - 1) * 10;
+      for (let row = 0; row < INVADER_ROWS; row++) {
+        for (let col = 0; col < INVADER_COLS; col++) {
+          invaders.push({
+            x: startX + col * (INVADER_W + INVADER_PAD_X),
+            y: startY + row * (INVADER_H + INVADER_PAD_Y),
+            w: INVADER_W,
+            h: INVADER_H,
+            type: row < 1 ? 2 : row < 3 ? 1 : 0,
+            alive: true,
+            anim: 0
+          });
+        }
+      }
+
+      ufo = { x: -60, y: 30, w: 50, h: 20, alive: false, dir: 1 };
+    }
+
+    // --- UFO ---
+    function spawnUfo() {
+      ufo.dir = Math.random() < 0.5 ? 1 : -1;
+      ufo.x = ufo.dir === 1 ? -60 : W + 10;
+      ufo.alive = true;
+      ufoActive = true;
+    }
+
+    // --- 描画ヘルパー ---
+    function drawInvader(x, y, type, anim, color) {
+      ctx.fillStyle = color;
+      if (type === 0) {
+        // クラゲ型
+        const p = anim === 0 ? [
+          [3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],
+          [2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[11,1],
+          [1,2],[2,2],[4,2],[5,2],[7,2],[8,2],[10,2],[11,2],[12,2],
+          [1,3],[2,3],[3,3],[4,3],[5,3],[6,3],[7,3],[8,3],[9,3],[10,3],[11,3],[12,3],
+          [2,4],[3,4],[5,4],[6,4],[7,4],[8,4],[9,4],[10,4],[11,4],
+          [3,5],[4,5],[5,5],[6,5],[7,5],[8,5],[9,5],[10,5],
+          [2,6],[3,6],[8,6],[9,6],[11,6],[12,6],
+          [1,7],[3,7],[4,7],[9,7],[11,7],[13,7]
+        ] : [
+          [3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],[10,0],
+          [2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],[11,1],
+          [1,2],[2,2],[4,2],[5,2],[7,2],[8,2],[10,2],[11,2],[12,2],
+          [1,3],[2,3],[3,3],[4,3],[5,3],[6,3],[7,3],[8,3],[9,3],[10,3],[11,3],[12,3],
+          [2,4],[3,4],[5,4],[6,4],[7,4],[8,4],[9,4],[10,4],[11,4],
+          [3,5],[4,5],[5,5],[6,5],[7,5],[8,5],[9,5],[10,5],
+          [1,6],[2,6],[3,6],[4,6],[9,6],[10,6],[11,6],[12,6],
+          [2,7],[1,7],[11,7],[12,7]
+        ];
+        const s = 2;
+        p.forEach(([px, py]) => ctx.fillRect(x + px * s - 2, y + py * s, s, s));
+      } else if (type === 1) {
+        // カニ型
+        const p = anim === 0 ? [
+          [1,0],[4,0],[7,0],[10,0],
+          [2,1],[3,1],[5,1],[6,1],[8,1],[9,1],
+          [1,2],[2,2],[3,2],[4,2],[5,2],[6,2],[7,2],[8,2],[9,2],[10,2],
+          [0,3],[1,3],[3,3],[4,3],[5,3],[6,3],[7,3],[8,3],[10,3],[11,3],
+          [0,4],[1,4],[2,4],[3,4],[4,4],[5,4],[6,4],[7,4],[8,4],[9,4],[10,4],[11,4],
+          [2,5],[3,5],[4,5],[5,5],[6,5],[7,5],[8,5],[9,5],
+          [3,6],[4,6],[7,6],[8,6],
+          [2,7],[3,7],[8,7],[9,7]
+        ] : [
+          [1,0],[4,0],[7,0],[10,0],
+          [2,1],[3,1],[5,1],[6,1],[8,1],[9,1],
+          [1,2],[2,2],[3,2],[4,2],[5,2],[6,2],[7,2],[8,2],[9,2],[10,2],
+          [0,3],[1,3],[3,3],[4,3],[5,3],[6,3],[7,3],[8,3],[10,3],[11,3],
+          [0,4],[1,4],[2,4],[3,4],[4,4],[5,4],[6,4],[7,4],[8,4],[9,4],[10,4],[11,4],
+          [2,5],[3,5],[4,5],[5,5],[6,5],[7,5],[8,5],[9,5],
+          [2,6],[5,6],[6,6],[9,6],
+          [3,7],[4,7],[7,7],[8,7]
+        ];
+        const s = 2.5;
+        p.forEach(([px, py]) => ctx.fillRect(x + px * s - 4, y + py * s, s, s));
+      } else {
+        // タコ型
+        const p = anim === 0 ? [
+          [2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],
+          [1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],
+          [0,2],[1,2],[3,2],[4,2],[5,2],[6,2],[7,2],[8,2],[10,2],[11,2],
+          [0,3],[1,3],[2,3],[3,3],[4,3],[5,3],[6,3],[7,3],[8,3],[9,3],[10,3],[11,3],
+          [0,4],[2,4],[4,4],[5,4],[6,4],[7,4],[9,4],[11,4],
+          [2,5],[3,5],[4,5],[7,5],[8,5],[9,5],
+          [3,6],[4,6],[7,6],[8,6]
+        ] : [
+          [2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0],
+          [1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,1],[9,1],[10,1],
+          [0,2],[1,2],[3,2],[4,2],[5,2],[6,2],[7,2],[8,2],[10,2],[11,2],
+          [0,3],[1,3],[2,3],[3,3],[4,3],[5,3],[6,3],[7,3],[8,3],[9,3],[10,3],[11,3],
+          [1,4],[3,4],[4,4],[5,4],[6,4],[7,4],[8,4],[10,4],
+          [2,5],[3,5],[8,5],[9,5],
+          [3,6],[4,6],[7,6],[8,6]
+        ];
+        const s = 2.5;
+        p.forEach(([px, py]) => ctx.fillRect(x + px * s - 4, y + py * s, s, s));
+      }
+    }
+
+    function drawPlayer(p) {
+      ctx.fillStyle = '#0f0';
+      // 本体
+      ctx.fillRect(p.x + 5, p.y + 8, p.w - 10, p.h - 8);
+      // 砲台
+      ctx.fillRect(p.x + 14, p.y + 2, 12, 10);
+      // 砲身
+      ctx.fillRect(p.x + 18, p.y, 4, 6);
+    }
+
+    function drawUfo(u) {
+      ctx.fillStyle = '#f00';
+      ctx.beginPath();
+      ctx.ellipse(u.x + u.w / 2, u.y + u.h / 2, u.w / 2, u.h / 2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f88';
+      ctx.beginPath();
+      ctx.ellipse(u.x + u.w / 2, u.y + u.h / 2 - 4, u.w / 4, u.h / 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    function drawExplosion(e) {
+      ctx.fillStyle = `rgba(255,150,0,${e.life / 30})`;
+      const r = (30 - e.life) * 0.8;
+      for (let i = 0; i < 8; i++) {
+        const angle = (i / 8) * Math.PI * 2;
+        ctx.fillRect(
+          e.x + Math.cos(angle) * r - 2,
+          e.y + Math.sin(angle) * r - 2,
+          4, 4
+        );
+      }
+    }
+
+    // --- メインループ ---
+    function update() {
+      if (state !== 'playing') return;
+
+      frame++;
+      animTick = Math.floor(frame / 20) % 2;
+
+      // プレイヤー移動
+      if (keys['ArrowLeft'] || keys['KeyA']) {
+        player.x = Math.max(0, player.x - PLAYER_SPEED);
+      }
+      if (keys['ArrowRight'] || keys['KeyD']) {
+        player.x = Math.min(W - player.w, player.x + PLAYER_SPEED);
+      }
+
+      // 発射
+      if (player.shootCooldown > 0) player.shootCooldown--;
+      if ((keys['Space'] || keys['ArrowUp'] || keys['KeyW']) && player.shootCooldown === 0 && bullets.length < 3) {
+        bullets.push({ x: player.x + player.w / 2 - 2, y: player.y - 4, w: 4, h: 12 });
+        player.shootCooldown = 15;
+      }
+
+      // 弾移動
+      bullets = bullets.filter(b => {
+        b.y -= BULLET_SPEED;
+        return b.y > -b.h;
+      });
+
+      // インベーダー移動
+      invaderStepTimer++;
+      const aliveInvaders = invaders.filter(i => i.alive);
+      const stepInterval = Math.max(6, invaderStepInterval - (INVADER_COLS * INVADER_ROWS - aliveInvaders.length));
+
+      if (invaderStepTimer >= stepInterval) {
+        invaderStepTimer = 0;
+
+        let drop = false;
+        let minX = Math.min(...aliveInvaders.map(i => i.x));
+        let maxX = Math.max(...aliveInvaders.map(i => i.x + i.w));
+
+        if (invaderDir === 1 && maxX >= W - 10) { drop = true; }
+        if (invaderDir === -1 && minX <= 10) { drop = true; }
+
+        if (drop) {
+          invaders.forEach(i => { if (i.alive) i.y += 16; });
+          invaderDir *= -1;
+        } else {
+          invaders.forEach(i => {
+            if (i.alive) {
+              i.x += invaderDir * 12;
+              i.anim = (i.anim + 1) % 2;
+            }
+          });
+        }
+      }
+
+      // インベーダーが最下部に到達
+      const lowestY = Math.max(...aliveInvaders.map(i => i.y + i.h));
+      if (lowestY >= player.y) {
+        loseLife();
+        return;
+      }
+
+      // インベーダーの弾
+      if (frame % Math.max(20, 60 - level * 5) === 0 && aliveInvaders.length > 0) {
+        // 底辺のインベーダーから発射
+        const cols = {};
+        aliveInvaders.forEach(i => {
+          const col = Math.round(i.x / (INVADER_W + INVADER_PAD_X));
+          if (!cols[col] || i.y > cols[col].y) cols[col] = i;
+        });
+        const shooters = Object.values(cols);
+        if (shooters.length > 0 && invaderBullets.length < 3 + level) {
+          const shooter = shooters[Math.floor(Math.random() * shooters.length)];
+          invaderBullets.push({
+            x: shooter.x + shooter.w / 2 - 2,
+            y: shooter.y + shooter.h,
+            w: 4, h: 10,
+            type: Math.floor(Math.random() * 3)
+          });
+        }
+      }
+
+      invaderBullets = invaderBullets.filter(b => {
+        b.y += 3 + level * 0.5;
+        return b.y < H;
+      });
+
+      // UFO
+      ufoTimer++;
+      if (!ufoActive && ufoTimer > 400 + Math.random() * 200) {
+        ufoTimer = 0;
+        spawnUfo();
+      }
+      if (ufoActive) {
+        ufo.x += ufo.dir * 2;
+        if (ufo.x > W + 60 || ufo.x < -70) {
+          ufo.alive = false;
+          ufoActive = false;
+        }
+      }
+
+      // 爆発アップデート
+      explosions = explosions.filter(e => {
+        e.life--;
+        return e.life > 0;
+      });
+
+      // --- 衝突判定 ---
+
+      // 自弾 vs インベーダー
+      bullets = bullets.filter(bullet => {
+        let hit = false;
+        for (let inv of invaders) {
+          if (!inv.alive) continue;
+          if (collide(bullet, inv)) {
+            inv.alive = false;
+            const pts = inv.type === 2 ? 30 : inv.type === 1 ? 20 : 10;
+            score += pts;
+            scoreEl.textContent = score;
+            explosions.push({ x: inv.x + inv.w / 2, y: inv.y + inv.h / 2, life: 30 });
+            hit = true;
+            break;
+          }
+        }
+        return !hit;
+      });
+
+      // 自弾 vs UFO
+      bullets = bullets.filter(bullet => {
+        if (ufoActive && ufo.alive && collide(bullet, ufo)) {
+          score += 100 + Math.floor(Math.random() * 5) * 50;
+          scoreEl.textContent = score;
+          explosions.push({ x: ufo.x + ufo.w / 2, y: ufo.y + ufo.h / 2, life: 30 });
+          ufo.alive = false;
+          ufoActive = false;
+          return false;
+        }
+        return true;
+      });
+
+      // 自弾 vs バリア
+      bullets = bullets.filter(bullet => {
+        let hit = false;
+        for (let barrier of barriers) {
+          for (let block of barrier) {
+            if (block.alive && collide(bullet, block)) {
+              block.alive = false;
+              hit = true;
+              break;
+            }
+          }
+          if (hit) break;
+        }
+        return !hit;
+      });
+
+      // 敵弾 vs プレイヤー
+      for (let b of invaderBullets) {
+        if (collide(b, player)) {
+          loseLife();
+          return;
+        }
+      }
+
+      // 敵弾 vs バリア
+      invaderBullets = invaderBullets.filter(bullet => {
+        let hit = false;
+        for (let barrier of barriers) {
+          for (let block of barrier) {
+            if (block.alive && collide(bullet, block)) {
+              block.alive = false;
+              hit = true;
+              break;
+            }
+          }
+          if (hit) break;
+        }
+        return !hit;
+      });
+
+      // 全滅チェック
+      if (aliveInvaders.length === 0) {
+        state = 'clear';
+        messageEl.textContent = `レベル ${level} クリア！ スペースキーで次へ`;
+      }
+    }
+
+    function collide(a, b) {
+      return a.x < b.x + b.w &&
+             a.x + a.w > b.x &&
+             a.y < b.y + b.h &&
+             a.y + a.h > b.y;
+    }
+
+    function loseLife() {
+      lives--;
+      livesEl.textContent = lives;
+      explosions.push({ x: player.x + player.w / 2, y: player.y + player.h / 2, life: 45 });
+
+      if (lives <= 0) {
+        state = 'gameover';
+        messageEl.textContent = 'GAME OVER - スペースキーでリスタート';
+      } else {
+        state = 'dead';
+        messageEl.textContent = '残機 -1 ... スペースキーで再開';
+        bullets = [];
+        invaderBullets = [];
+        player.x = W / 2 - PLAYER_W / 2;
+        player.shootCooldown = 0;
+      }
+    }
+
+    function handleSpace() {
+      if (state === 'title') {
+        score = 0;
+        lives = 3;
+        scoreEl.textContent = score;
+        livesEl.textContent = lives;
+        levelEl.textContent = 1;
+        init(1);
+        state = 'playing';
+        messageEl.textContent = '';
+      } else if (state === 'dead') {
+        state = 'playing';
+        messageEl.textContent = '';
+      } else if (state === 'gameover') {
+        score = 0;
+        lives = 3;
+        scoreEl.textContent = score;
+        livesEl.textContent = lives;
+        levelEl.textContent = 1;
+        init(1);
+        state = 'playing';
+        messageEl.textContent = '';
+      } else if (state === 'clear') {
+        const nextLevel = level + 1;
+        levelEl.textContent = nextLevel;
+        init(nextLevel);
+        state = 'playing';
+        messageEl.textContent = '';
+      }
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, W, H);
+
+      // 星空
+      ctx.fillStyle = '#fff';
+      for (let i = 0; i < 60; i++) {
+        const sx = (i * 137 + 17) % W;
+        const sy = (i * 97 + 31) % H;
+        const brightness = ((frame + i * 7) % 60) < 30 ? 0.3 : 0.8;
+        ctx.globalAlpha = brightness;
+        ctx.fillRect(sx, sy, 1, 1);
+      }
+      ctx.globalAlpha = 1;
+
+      if (state === 'title') {
+        ctx.fillStyle = '#0f0';
+        ctx.font = 'bold 48px Courier New';
+        ctx.textAlign = 'center';
+        ctx.fillText('SPACE', W / 2, H / 2 - 40);
+        ctx.fillText('INVADERS', W / 2, H / 2 + 20);
+        ctx.font = '16px Courier New';
+        ctx.fillStyle = Math.floor(frame / 30) % 2 === 0 ? '#0f0' : '#080';
+        ctx.fillText('スペースキーでスタート', W / 2, H / 2 + 80);
+        ctx.textAlign = 'left';
+
+        // スコア表
+        const colors = ['#0ff', '#0f0', '#f0f'];
+        const labels = ['UFO', 'カニ / タコ', 'クラゲ'];
+        const pts = ['???', '20 / 10', '30'];
+        colors.forEach((c, i) => {
+          ctx.fillStyle = c;
+          ctx.font = '14px Courier New';
+          ctx.textAlign = 'left';
+          ctx.fillText(`${labels[i]} = ${pts[i]}点`, W / 2 - 100, H / 2 + 120 + i * 22);
+        });
+        ctx.textAlign = 'left';
+        return;
+      }
+
+      // バリア
+      barriers.forEach(barrier => {
+        barrier.forEach(block => {
+          if (block.alive) {
+            ctx.fillStyle = '#0a0';
+            ctx.fillRect(block.x, block.y, block.w, block.h);
+          }
+        });
+      });
+
+      // インベーダー
+      const colors = ['#0ff', '#0f0', '#f0f'];
+      invaders.forEach(inv => {
+        if (!inv.alive) return;
+        drawInvader(inv.x, inv.y, inv.type, inv.anim, colors[inv.type]);
+      });
+
+      // UFO
+      if (ufoActive && ufo.alive) {
+        drawUfo(ufo);
+      }
+
+      // プレイヤー
+      if (state !== 'dead' || Math.floor(frame / 5) % 2 === 0) {
+        drawPlayer(player);
+      }
+
+      // 自弾
+      bullets.forEach(b => {
+        ctx.fillStyle = '#ff0';
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+      });
+
+      // 敵弾
+      invaderBullets.forEach(b => {
+        ctx.fillStyle = '#f44';
+        if (b.type === 0) {
+          ctx.fillRect(b.x, b.y, b.w, b.h);
+        } else if (b.type === 1) {
+          ctx.fillRect(b.x + 1, b.y, 2, 4);
+          ctx.fillRect(b.x, b.y + 4, 4, 2);
+          ctx.fillRect(b.x + 1, b.y + 6, 2, 4);
+        } else {
+          ctx.save();
+          ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+          ctx.rotate(frame * 0.2);
+          ctx.fillRect(-2, -5, 4, 10);
+          ctx.restore();
+        }
+      });
+
+      // 爆発
+      explosions.forEach(drawExplosion);
+
+      // 地面ライン
+      ctx.fillStyle = '#0f0';
+      ctx.fillRect(0, H - 10, W, 2);
+
+      // GAME OVER オーバーレイ
+      if (state === 'gameover') {
+        ctx.fillStyle = 'rgba(0,0,0,0.5)';
+        ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#f00';
+        ctx.font = 'bold 56px Courier New';
+        ctx.textAlign = 'center';
+        ctx.fillText('GAME OVER', W / 2, H / 2);
+        ctx.fillStyle = '#0f0';
+        ctx.font = '18px Courier New';
+        ctx.fillText(`最終スコア: ${score}`, W / 2, H / 2 + 50);
+        ctx.textAlign = 'left';
+      }
+
+      if (state === 'clear') {
+        ctx.fillStyle = 'rgba(0,0,0,0.4)';
+        ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#ff0';
+        ctx.font = 'bold 48px Courier New';
+        ctx.textAlign = 'center';
+        ctx.fillText('CLEAR!', W / 2, H / 2);
+        ctx.textAlign = 'left';
+      }
+    }
+
+    function loop() {
+      update();
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    // タイトル画面初期化
+    frame = 0;
+    loop();
+  </script>
+</body>
+</html>
